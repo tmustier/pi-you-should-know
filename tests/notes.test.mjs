@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { after, test } from 'node:test';
-import fs, { existsSync, mkdtempSync, readFileSync, rmSync, realpathSync } from 'node:fs';
+import fs, { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, realpathSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { execFileSync } from 'node:child_process';
 import { join } from 'node:path';
@@ -81,7 +81,7 @@ test('each note ends with Ask agent and × buttons that answer it in one click',
   const ctx = {
     mode: 'tui', hasUI: true, isIdle: () => true, cwd: home,
     sessionManager: { getSessionDir: () => home, getSessionId: () => 'inline-buttons' },
-    ui: { notify() {}, setWidget: (_, factory) => { widget = factory?.(undefined, { fg: (_, s) => s, bold: (s) => s }); } },
+    ui: { notify() {}, setWidget: (_, factory) => { widget = factory?.({ terminal: { rows: 40 } }, { fg: (_, s) => s, bold: (s) => s }); } },
   };
   handlers.get('session_start')({}, ctx);
   const click = (text, label) => {
@@ -92,11 +92,13 @@ test('each note ends with Ask agent and × buttons that answer it in one click',
   };
   await command('test', ctx);
   assert.match(widget.render(100)[0], /This is a test note from \/ysk test\. {2}\[Ask agent\] {2}\[×\]$/);
+  // One click on the note's text opens it with its explanation, then the evidence, then the buttons.
   click('test note', 'Heads up');
-  assert.ok(widget.render(100).some((line) => line.trim() === '[Explain]'));
-  click('[Explain]', '[Explain]');
-  assert.ok(widget.render(100).some((line) => line.includes('Nothing is wrong.')));
-  assert.ok(widget.render(100).some((line) => line.trim() === '[Ask agent]  [Dismiss]'));
+  assert.deepEqual(widget.render(100).slice(1).map((line) => line.trim()), [
+    'Nothing is wrong. This note only checks that notes reach your screen.',
+    'Evidence: /ysk test',
+    '[Ask agent]  [Dismiss]',
+  ]);
   click('test note', '[Ask agent]');
   assert.equal(sent.length, 1);
   assert.match(sent[0], /This is a test note/);
@@ -129,7 +131,7 @@ test('each note ends with Ask agent and × buttons that answer it in one click',
       return options[0];
     };
     ctx.ui.custom = async (factory) => new Promise((done) => {
-      const screen = factory(null, { fg: (_, text) => text }, null, done);
+      const screen = factory({ terminal: { rows: 40 }, requestRender() {} }, { fg: (_, text) => text }, null, done);
       assert.ok(screen.render(100).some((line) => line.includes('[2 Ask agent]')));
       screen.handleInput(key);
     });
@@ -144,5 +146,74 @@ test('each note ends with Ask agent and × buttons that answer it in one click',
     await command('', ctx);
     assert.equal(sent.length, before + (pick[0] === '2' ? 1 : 0));
   }
+  handlers.get('session_shutdown')({}, ctx);
+});
+
+test('an explanation too long for the terminal scrolls, and its buttons stay on screen', async () => {
+  const handlers = new Map();
+  const terminal = { rows: 20 };
+  const theme = { fg: (_, s) => s, bold: (s) => s };
+  let command, widget;
+  extension({ on: (event, handler) => handlers.set(event, handler), registerCommand: (_, value) => { command = value.handler; }, registerShortcut() {}, sendUserMessage() {} });
+  const points = Array.from({ length: 30 }, (_, i) => `Point ${i + 1}.`);
+  const note = { id: 'long', line: 'A long note.', tag: 'Heads up', evidence: 'receipt.txt', explanation: points.join('\n\n'), shownAt: Date.now(), promptsSurvived: 0 };
+  mkdirSync(join(home, 'artifacts/long-explanation'), { recursive: true });
+  writeFileSync(join(home, 'artifacts/long-explanation/you-should-know.json'), JSON.stringify({ notes: [note], answered: [] }));
+  const ctx = {
+    mode: 'tui', hasUI: true, isIdle: () => true, cwd: home,
+    sessionManager: { getSessionDir: () => home, getSessionId: () => 'long-explanation' },
+    ui: { notify() {}, setWidget: (_, factory) => { widget = factory?.({ terminal }, theme); } },
+  };
+  handlers.get('session_start')({}, ctx);
+  const wheel = (wheelDelta) => widget.handleMouse({ type: 'wheel', button: 'none', x: 3, y: 2, wheelDelta });
+  assert.equal(widget.render(100).length, 1);
+  widget.handleMouse({ type: 'click', button: 'left', x: 3, y: 0 });
+
+  // The open note leaves 10 of the 20 rows for the editor and the rest: its line, seven lines of explanation, where you are, the buttons.
+  let lines = widget.render(100);
+  assert.equal(lines.length, 10);
+  assert.match(lines[0], /A long note\./);
+  assert.equal(lines[1].trim(), 'Point 1.');
+  assert.match(lines.at(-2), /^ {2}Lines 1–7 of \d+ · scroll to read the rest$/);
+  assert.equal(lines.at(-1).trim(), '[Ask agent]  [Dismiss]');
+  // Scrolling to the end shows every line of the explanation and then the evidence.
+  const seen = new Set();
+  for (let i = 0; i < 40; i++) {
+    lines = widget.render(100);
+    assert.equal(lines.length, 10);
+    lines.slice(1, -2).forEach((line) => seen.add(line.trim()));
+    assert.deepEqual(wheel(3), { handled: true });
+  }
+  for (const point of points) assert.ok(seen.has(point), `never showed ${point}`);
+  assert.equal(lines.at(-3).trim(), 'Evidence: receipt.txt');
+  const [, last, total] = /Lines \d+–(\d+) of (\d+)/.exec(lines.at(-2));
+  assert.equal(last, total);
+  wheel(-1000);
+  assert.equal(widget.render(100)[1].trim(), 'Point 1.');
+  // A terminal with room shows it all, and the wheel is left to the conversation above.
+  terminal.rows = 200;
+  lines = widget.render(100);
+  assert.ok(lines.length > 60 && !lines.some((line) => line.includes('scroll to read the rest')));
+  assert.equal(wheel(3), undefined);
+
+  // The keyboard screen fits the same way: /ysk, then Explain.
+  terminal.rows = 20;
+  ctx.ui.select = async (_title, options) => options[0];
+  let renders = 0;
+  ctx.ui.custom = async (factory) => new Promise((done) => {
+    const screen = factory({ terminal, requestRender: () => { renders++; } }, theme, null, done);
+    const where = () => screen.render(100).find((line) => line.includes('to read the rest')).trim();
+    assert.equal(screen.render(100).length, 8);
+    assert.equal(where().replace(/of \d+/, 'of N'), 'Lines 1–5 of N · ↑↓ to read the rest');
+    assert.equal(screen.render(100).at(-1).trim(), '[2 Ask agent]  [0 Dismiss]');
+    screen.handleInput('\u001b[B');
+    screen.handleInput('\u001b[B');
+    assert.match(where(), /^Lines 3–7 /);
+    for (let i = 0; i < 5; i++) screen.handleInput('\u001b[A');
+    assert.match(where(), /^Lines 1–5 /);
+    assert.equal(renders, 7);
+    screen.handleInput('0');
+  });
+  await command('', ctx);
   handlers.get('session_shutdown')({}, ctx);
 });
