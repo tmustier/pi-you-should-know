@@ -15,7 +15,8 @@ registerHooks({ resolve(specifier, context, next) {
   if (specifier === 'node:os') return { url: data(`export const homedir = () => ${JSON.stringify(home)}`), shortCircuit: true };
   if (specifier === '@earendil-works/pi-coding-agent') return { url: data('export class DynamicBorder {}; export const getMarkdownTheme = () => ({})'), shortCircuit: true };
   if (specifier === '@earendil-works/pi-tui') return { url: data(`
-    export class Container {}; export class Markdown { render() { return []; } }; export class Text {};
+    export class Container {}; export class Text {};
+    export class Markdown { constructor(text) { this.text = text; } render() { return this.text.split('\\n').map((line) => '  ' + line); } };
     export const matchesKey = () => false;
     export const truncateToWidth = (s) => s;
     export const wrapTextWithAnsi = (s) => [s];
@@ -26,13 +27,15 @@ registerHooks({ resolve(specifier, context, next) {
 const { default: extension } = await import(process.env.YSK_TEST_SOURCE ?? '../extensions/you-should-know/index.ts');
 
 const settleDown = () => new Promise((resolve) => setTimeout(resolve, 20));
+const tui = { terminal: { rows: 40 } };
 function open(session) {
   const handlers = new Map();
   const replies = [];
   const prompts = [];
   const notices = [];
+  const sent = [];
   let widget;
-  extension({ on: (event, handler) => handlers.set(event, handler), registerCommand() {}, registerShortcut() {} });
+  extension({ on: (event, handler) => handlers.set(event, handler), registerCommand() {}, registerShortcut() {}, sendUserMessage: (text) => sent.push(text) });
   const ctx = {
     mode: 'tui', hasUI: true, cwd: home, isIdle: () => false,
     model: { id: 'fixture', provider: 'fixture', api: 'anthropic-messages' },
@@ -50,7 +53,7 @@ function open(session) {
   let turn = 0;
   const llm = { llmMessages: [{ role: 'user', content: [{ type: 'text', text: 'work' }] }] };
   return {
-    replies, prompts, notices,
+    replies, prompts, notices, sent,
     main: (messages, cached) => {
       handlers.get('before_provider_request')({ payload: { model: 'fixture', messages } });
       handlers.get('message_end')({ message: { role: 'assistant', usage: { cacheRead: cached, cacheWrite: 0 } } });
@@ -61,12 +64,12 @@ function open(session) {
     turns: async (n) => { for (let i = 0; i < n; i++) { handlers.get('turn_end')({ turnIndex: ++turn, context: llm }, ctx); await settleDown(); } },
     end: async () => { await handlers.get('agent_before_settle')({ context: llm }, ctx); await settleDown(); turn = 0; },
     lines: () => {
-      const component = widget?.(null, { fg: (_n, t) => t, bold: (t) => t });
+      const component = widget?.(tui, { fg: (_n, t) => t, bold: (t) => t });
       return component ? component.render(200) : [];
     },
     // Fullscreen mouse: render, then left-click column x of row y.
     click: async (x, y) => {
-      const component = widget(null, { fg: (_n, t) => t, bold: (t) => t });
+      const component = widget(tui, { fg: (_n, t) => t, bold: (t) => t });
       component.render(200);
       component.handleMouse({ type: 'click', button: 'left', x, y });
       await settleDown();
@@ -202,7 +205,6 @@ test('concurrent explanation cannot overwrite detection cache diagnostics', asyn
   s.main([{ role: 'user', content: [{ type: 'text', text: 'different' }] }], 9000);
   s.replies.push('An explanation.');
   await s.click(3, 0);
-  await s.click(3, 1);
   pending.resolve('learn: none');
   await settleDown();
   const check = events().findLast((e) => e.event === 'check');
@@ -213,18 +215,34 @@ test('concurrent explanation cannot overwrite detection cache diagnostics', asyn
 });
 
 
-test('a failed inline explanation offers Explain again and can be retried', async () => {
+test('opening a note without an explanation writes one, and a failure can be retried', async () => {
   const s = open('explanation-retry');
   s.replies.push('learn: A note without an explanation.\ntag: Heads up');
   await s.turns(6);
-  await s.click(3, 0);
   s.replies.push({ then: (_resolve, reject) => reject(new Error('model unavailable')) });
-  await s.click(3, 1);
+  await s.click(3, 0);
   assert.ok(s.lines().some((line) => line.includes('model unavailable')));
-  assert.equal(s.lines().at(-1).trim(), '[Explain]');
+  assert.equal(s.lines().at(-1).trim(), '[Try again]');
   s.replies.push('The explanation is available now.');
   await s.click(3, s.lines().length - 1);
-  assert.equal(s.lines().at(-1).trim(), '[Ask agent]  [Dismiss]');
-  assert.ok(!s.lines().some((line) => line.includes('model unavailable')));
+  assert.deepEqual(s.lines().slice(1).map((line) => line.trim()), ['The explanation is available now.', '[Ask agent]  [Dismiss]']);
+  // Closing and reopening the note shows the same explanation without asking again.
+  const asked = s.prompts.length;
+  await s.click(3, 0);
+  assert.equal(s.lines().length, 1);
+  await s.click(3, 0);
+  assert.equal(s.lines()[1].trim(), 'The explanation is available now.');
+  assert.equal(s.prompts.length, asked);
+  s.close();
+});
+
+test('Ask agent sends the explanation the open note shows', async () => {
+  const s = open('ask-sends-shown');
+  s.replies.push('learn: The agent skipped a step.\ntag: Heads up', 'Written when the note was opened.');
+  await s.turns(6);
+  await s.click(3, 0);
+  assert.equal(s.lines()[1].trim(), 'Written when the note was opened.');
+  await s.click(3, s.lines().length - 1);
+  assert.deepEqual(s.sent, ['Here is a note offered by a side agent:\n> Heads up \u00b7 The agent skipped a step.\n>\n> Written when the note was opened.']);
   s.close();
 });

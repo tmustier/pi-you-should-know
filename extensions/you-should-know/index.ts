@@ -4,7 +4,7 @@
 // `context.llmMessages`, select a side model, append the detect prompt and ask whether
 // there's something the user should know but probably missed. Most of the time the answer is
 // `learn: none`. When it isn't, show a note above the editor. Respond with /ysk (or alt+shift+y).
-// In fullscreen mode, click a note to open it under its line and answer it with buttons.
+// In fullscreen mode, click a note to read its explanation under its line and answer it with buttons.
 //
 // Reference (extracted from the Claude Code binary): ~/.pi/agent/reference/you-should-know/
 //
@@ -20,7 +20,7 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import type { ExtensionAPI, ExtensionContext, Theme } from "@earendil-works/pi-coding-agent";
 import type { Context, Message } from "@earendil-works/pi-ai";
 import { DynamicBorder, getMarkdownTheme } from "@earendil-works/pi-coding-agent";
-import type { Component, TuiMouseEvent } from "@earendil-works/pi-tui";
+import type { Component, TUI, TuiMouseEvent } from "@earendil-works/pi-tui";
 import { Container, Markdown, matchesKey, Text, truncateToWidth, visibleWidth, wrapTextWithAnsi } from "@earendil-works/pi-tui";
 
 // ---- constants copied from the CC mod ----
@@ -31,6 +31,12 @@ const FREE_IGNORES = 2; // var ut=2
 const HISTORY_MAX = 50; // var $t=50
 const MAX_NOTES = 5; // local: notes queue until answered; new notes wait while the queue is full
 const UNDO_MS = 5000; // agent-default (not a user rule): 2026-10-05. How long "Dismissed · Undo" stays after a click.
+// agent-default (not a user rule): 2026-11-29. Rows an open note leaves for everything else around
+// the editor (the status line, other widgets, the editor, the footer) and a line of conversation.
+// Pi cuts off what that area cannot fit, so a taller note would lose its last lines and its buttons.
+// Its explanation scrolls instead, in at least MIN_BODY rows.
+const ROWS_FOR_REST = 10;
+const MIN_BODY = 3;
 const backoff = (ignoredInARow: number) =>
 	ignoredInARow <= FREE_IGNORES ? 0 : Math.min(MAX_SKIP, 2 ** (ignoredInARow - FREE_IGNORES - 1)); // kn()
 
@@ -210,6 +216,18 @@ class ButtonRow<A extends string> implements Component {
 	invalidate() {}
 }
 
+/** At most `room` of `lines`, starting at line `top`. When some are hidden, the last line shown says which ones are on screen. */
+function windowed(lines: string[], room: number, top: number, indent: number, how: string, theme: Theme) {
+	if (lines.length <= room) return { lines, top: 0, max: 0 };
+	const shown = room - 1;
+	const max = lines.length - shown;
+	const at = Math.max(0, Math.min(max, top));
+	const where = `Lines ${at + 1}\u2013${at + shown} of ${lines.length} \u00b7 ${how}`;
+	return { lines: [...lines.slice(at, at + shown), " ".repeat(indent) + theme.fg("dim", where)], top: at, max };
+}
+/** Rows an explanation may take, given the other lines its note or screen shows. */
+const bodyRoom = (terminalRows: number, otherLines: number) => Math.max(MIN_BODY, terminalRows - ROWS_FOR_REST - otherLines);
+
 /** Evidence that starts with an existing file (`src/a.ts:12 ...`) gets a terminal link to that file. */
 function linkEvidence(evidence: string, cwd: string) {
 	const m = /^([^\s,;()]+?)(:\d+(?:[:-]\d+)?)?(?=$|[\s,;)])/.exec(evidence);
@@ -229,7 +247,7 @@ const LINE_BUTTONS: Button<"ask" | "dismiss">[] = [
 	{ label: "Ask agent", action: "ask" },
 	{ label: "\u00d7", action: "dismiss", dim: true },
 ];
-const OPEN_BUTTONS: Button<"explain">[] = [{ label: "Explain", action: "explain" }];
+const RETRY_BUTTONS: Button<"explain">[] = [{ label: "Try again", action: "explain" }];
 const EXPLAINED_BUTTONS: Button<"ask" | "dismiss">[] = [
 	{ label: "Ask agent", action: "ask" },
 	{ label: "Dismiss", action: "dismiss", dim: true },
@@ -267,12 +285,14 @@ const CLIENT_ANSWERS = new Map([
 export default function (pi: ExtensionAPI) {
 	let state = loadState();
 	let notes: Note[] = []; // oldest first; /ysk and alt+x act on current(): the open note, else notes[0]
-	// Fullscreen mouse: which note is open under its line, its explanation, and the last undoable answer.
+	// Fullscreen mouse: which note is open under its line, how far its explanation is scrolled,
+	// the explanation of each note opened so far, and the last undoable answer.
 	let expandedId: string | undefined;
+	let bodyTop = 0;
 	type View =
 		| { status: "writing" }
 		| { status: "failed"; error: string }
-		| { status: "shown"; text: string; md: Markdown };
+		| { status: "shown"; md: Markdown };
 	const views = new Map<string, View>();
 	let undo: { note: Note; index: number; timer: ReturnType<typeof setTimeout> } | undefined;
 	const current = () => notes.find((n) => n.id === expandedId) ?? notes[0];
@@ -332,20 +352,23 @@ export default function (pi: ExtensionAPI) {
 			ctx.ui.setWidget(WIDGET, undefined);
 			return;
 		}
-		ctx.ui.setWidget(WIDGET, (_tui, theme) => notesWidget(ctx, theme));
+		ctx.ui.setWidget(WIDGET, (tui, theme) => notesWidget(ctx, tui, theme));
 	};
 
 	// The current note on one line, then "N more waiting" when others are queued; clicking that
 	// shows every note (no key hint line: alt+x dismisses, /ysk or alt+shift+y responds).
 	// In fullscreen mode each note ends with [Ask agent] [×]; clicking its text opens it to show
-	// the evidence and an Explain button.
+	// its explanation, then the evidence, then Ask agent and Dismiss. An explanation too long for
+	// the terminal scrolls with the mouse wheel; the note's line and the buttons stay on screen.
 	type Row = { note?: Note; hits?: Hit<Act>[]; opens?: boolean };
-	const notesWidget = (ctx: ExtensionContext, theme: Theme): Component => {
+	const notesWidget = (ctx: ExtensionContext, tui: TUI, theme: Theme): Component => {
 		let rows: Row[] = [];
+		let bodyMax = 0;
 		return {
 			render(width: number) {
 				const lines: string[] = [];
 				rows = [];
+				let body: { at: number; length: number } | undefined;
 				const add = (ls: string[], row: Row) => {
 					for (const l of ls) {
 						lines.push(truncateToWidth(l, width, ""));
@@ -380,25 +403,38 @@ export default function (pi: ExtensionAPI) {
 						add(wrapped, { note: n, opens: true });
 						buttons.lines.forEach((l, i) => add([l], { note: n, hits: buttons.hits[i] }));
 					}
-					if (n.id !== expandedId) continue;
-					if (n.evidence) add(wrapTextWithAnsi("  " + theme.fg("dim", "Evidence: ") + linkEvidence(n.evidence, ctx.cwd), width), {});
 					const v = views.get(n.id);
-					if (v?.status === "shown") add(v.md.render(width), {});
-					if (v?.status === "failed") add(wrapTextWithAnsi("  " + theme.fg("error", v.error), width), {});
-					if (v?.status === "writing") {
-						add(["  " + theme.fg("dim", "Writing\u2026")], {});
-						continue;
-					}
-					const laid = layoutButtons(v?.status === "shown" ? EXPLAINED_BUTTONS : OPEN_BUTTONS, width, 2, theme);
+					if (n.id !== expandedId || !v) continue;
+					const at = lines.length;
+					if (v.status === "shown") add([...v.md.render(width)], {});
+					if (v.status === "failed") add(wrapTextWithAnsi("  " + theme.fg("error", v.error), width), {});
+					if (v.status === "writing") add(["  " + theme.fg("dim", "Writing\u2026")], {});
+					if (n.evidence) add(wrapTextWithAnsi("  " + theme.fg("dim", "Evidence: " + linkEvidence(n.evidence, ctx.cwd)), width), {});
+					body = { at, length: lines.length - at };
+					if (v.status === "writing") continue;
+					const laid = layoutButtons(v.status === "shown" ? EXPLAINED_BUTTONS : RETRY_BUTTONS, width, 2, theme);
 					laid.lines.forEach((l, i) => add([l], { note: n, hits: laid.hits[i] }));
 				}
 				if (notes.length > 1) {
 					const label = showAll ? "Show one" : `${notes.length - 1} more waiting`;
 					add(["  " + theme.fg("dim", label)], { hits: [{ x0: 2, x1: 2 + visibleWidth(label), action: "more" }] });
 				}
+				bodyMax = 0;
+				if (body) {
+					const room = bodyRoom(tui.terminal.rows, lines.length - body.length);
+					const part = windowed(lines.slice(body.at, body.at + body.length), room, bodyTop, 2, "scroll to read the rest", theme);
+					bodyTop = part.top;
+					bodyMax = part.max;
+					lines.splice(body.at, body.length, ...part.lines);
+					rows.splice(body.at, body.length, ...part.lines.map(() => ({})));
+				}
 				return lines;
 			},
 			handleMouse(e: TuiMouseEvent) {
+				if (e.type === "wheel" && bodyMax > 0) {
+					bodyTop = Math.max(0, Math.min(bodyMax, bodyTop + (e.wheelDelta ?? 0)));
+					return { handled: true };
+				}
 				const row = rows[e.y];
 				if (!row) return undefined;
 				const action = clicked(row.hits, e);
@@ -409,11 +445,12 @@ export default function (pi: ExtensionAPI) {
 				if (row.note && row.opens && e.type === "click" && e.button === "left") {
 					const n = row.note;
 					expandedId = expandedId === n.id ? undefined : n.id;
+					bodyTop = 0;
 					if (expandedId) {
 						engage();
 						log({ event: "expand", via: "mouse", line: n.line, msToAnswer: Date.now() - n.shownAt });
-					}
-					render(ctx);
+						void explain(ctx, n);
+					} else render(ctx);
 					return { handled: true };
 				}
 				return undefined;
@@ -494,31 +531,35 @@ export default function (pi: ExtensionAPI) {
 			return render(ctx);
 		}
 		if (!n || !notes.includes(n)) return;
-		if (a === "explain") {
-			if (views.get(n.id)?.status === "writing") return;
-			const writing: View = { status: "writing" };
-			views.set(n.id, writing);
-			render(ctx);
-			let view: View;
-			try {
-				const text = n.explanation ?? (await fork(ctx, lastLlmMessages, explainPrompt(n.line), new AbortController().signal)).text;
-				view = text
-					? { status: "shown", text, md: new Markdown(text, 2, 0, getMarkdownTheme()) }
-					: { status: "failed", error: "No explanation came back." };
-			} catch (err) {
-				view = { status: "failed", error: `Couldn’t write that explanation: ${err}` };
-			}
-			if (views.get(n.id) === writing) {
-				views.set(n.id, view);
-				render(ctx);
-			}
-			return;
-		}
-		const view = views.get(n.id);
-		const explanation = view?.status === "shown" ? view.text : undefined;
+		if (a === "explain") return explain(ctx, n);
+		const explained = views.get(n.id)?.status === "shown";
 		removeNote(ctx, n, a === "dismiss");
-		if (a === "ask") chatInMain(n, explanation ?? n.explanation);
-		log({ event: "answer", answer: a === "ask" ? "chat" : "dismiss", via: "mouse", explained: !!explanation, line: n.line, msToAnswer: Date.now() - n.shownAt });
+		// The agent is sent the explanation the note shows when it is open.
+		if (a === "ask") chatInMain(n, n.explanation);
+		log({ event: "answer", answer: a === "ask" ? "chat" : "dismiss", via: "mouse", explained, line: n.line, msToAnswer: Date.now() - n.shownAt });
+	}
+
+	/** Show an open note's explanation. The check writes one with nearly every note; a note without one gets it written now and keeps it. */
+	async function explain(ctx: ExtensionContext, n: Note) {
+		const was = views.get(n.id)?.status;
+		if (was !== "shown" && was !== "writing") {
+			let error = "No explanation came back.";
+			if (!n.explanation) {
+				const writing: View = { status: "writing" };
+				views.set(n.id, writing);
+				render(ctx);
+				try {
+					n.explanation = (await fork(ctx, lastLlmMessages, explainPrompt(n.line), new AbortController().signal)).text || undefined;
+				} catch (err) {
+					error = `Couldn’t write that explanation: ${err}`;
+				}
+				if (views.get(n.id) !== writing) return;
+			}
+			views.set(n.id, n.explanation
+				? { status: "shown", md: new Markdown(n.explanation, 2, 0, getMarkdownTheme()) }
+				: { status: "failed", error });
+		}
+		render(ctx);
 	}
 
 	async function fork(ctx: ExtensionContext, llmMessages: Message[], prompt: string, signal: AbortSignal) {
@@ -972,12 +1013,34 @@ export default function (pi: ExtensionAPI) {
 			try {
 				if (!n.explanation) ctx.ui.notify("One moment\u2026", "info");
 				const text = n.explanation ?? (await fork(ctx, lastLlmMessages, explainPrompt(n.line), new AbortController().signal)).text;
-				const choice = await ctx.ui.custom<"chat" | "dismiss">((_tui, theme, _kb, done) => {
+				const choice = await ctx.ui.custom<"chat" | "dismiss">((tui, theme, _kb, done) => {
 					const c = new Container();
 					const border = new DynamicBorder((s: string) => theme.fg("accent", s));
+					const md = new Markdown(text, 1, 1, getMarkdownTheme());
+					// An explanation too long for the terminal scrolls with the arrow keys or the wheel.
+					let top = 0, max = 0;
+					const scroll = (by: number) => {
+						top = Math.max(0, Math.min(max, top + by));
+						tui.requestRender();
+					};
+					const body: Component = {
+						render(width: number) {
+							// Around the explanation: two borders, the tag line and the buttons.
+							const part = windowed([...md.render(width)], bodyRoom(tui.terminal.rows, 4), top, 1, "\u2191\u2193 to read the rest", theme);
+							top = part.top;
+							max = part.max;
+							return part.lines;
+						},
+						handleMouse(e: TuiMouseEvent) {
+							if (e.type !== "wheel" || max === 0) return undefined;
+							scroll(e.wheelDelta ?? 0);
+							return { handled: true };
+						},
+						invalidate: () => md.invalidate(),
+					};
 					c.addChild(border);
 					c.addChild(new Text(theme.fg("accent", `\u2726 ${n.tag}`), 1, 0));
-					c.addChild(new Markdown(text, 1, 1, getMarkdownTheme()));
+					c.addChild(body);
 					// Enter and Esc also dismiss.
 					c.addChild(new ButtonRow(EXPLAIN_SCREEN_BUTTONS, theme, done));
 					c.addChild(border);
@@ -988,6 +1051,8 @@ export default function (pi: ExtensionAPI) {
 						handleInput: (d: string) => {
 							if (d === "2") done("chat");
 							else if (d === "0" || matchesKey(d, "enter") || matchesKey(d, "escape")) done("dismiss");
+							else if (matchesKey(d, "up")) scroll(-1);
+							else if (matchesKey(d, "down")) scroll(1);
 						},
 					};
 				});
