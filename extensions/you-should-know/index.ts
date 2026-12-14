@@ -277,6 +277,11 @@ type Aligned =
 		{ format: "responses" }
 	); payload: Payload; copiedMain?: Payload };
 
+// Each side request is recorded in the session as usage plus a `side-call` entry of this kind.
+type SideCallKind = "you_should_know_check" | "you_should_know_settle" | "you_should_know_explain";
+// The Claude Code adapter's API id (pi-claude-code model-catalog API_ID).
+const CLAUDE_CODE_API = "claude-code-stream-json";
+
 // Older RPC clients still send "knew"; it now only dismisses the note.
 const CLIENT_ANSWERS = new Map([
 	["knew", "dismiss"], ["dismiss", "dismiss"], ["learn", "learn_more"], ["send", "chat"],
@@ -549,7 +554,7 @@ export default function (pi: ExtensionAPI) {
 				views.set(n.id, writing);
 				render(ctx);
 				try {
-					n.explanation = (await fork(ctx, lastLlmMessages, explainPrompt(n.line), new AbortController().signal)).text || undefined;
+					n.explanation = (await fork(ctx, lastLlmMessages, explainPrompt(n.line), new AbortController().signal, "you_should_know_explain")).text || undefined;
 				} catch (err) {
 					error = `Couldn’t write that explanation: ${err}`;
 				}
@@ -562,10 +567,14 @@ export default function (pi: ExtensionAPI) {
 		render(ctx);
 	}
 
-	async function fork(ctx: ExtensionContext, llmMessages: Message[], prompt: string, signal: AbortSignal) {
+	async function fork(ctx: ExtensionContext, llmMessages: Message[], prompt: string, signal: AbortSignal, kind: SideCallKind) {
 		const { model, thinking } = pickModel(ctx);
 		if (!model) throw new Error("no model");
 		const same = isMain(ctx, model) && thinking === undefined;
+		// Taken at launch: the side call belongs to this session and follows this message.
+		const epoch = sessionEpoch;
+		const parentTurnId = ctx.sessionManager.getBranch().findLast((entry) => entry.type === "message")?.id;
+		const t0 = Date.now();
 		const messages = [
 			...llmMessages,
 			{ role: "user" as const, content: [{ type: "text" as const, text: prompt }], timestamp: Date.now() },
@@ -584,11 +593,14 @@ export default function (pi: ExtensionAPI) {
 				return aligned?.payload;
 			},
 		};
+		// Anthropic keeps per-session message thread state; a side call must not replace main's.
+		const sideOptions = model.api === "anthropic-messages" ? { ...options, disableContinuation: true } : options;
 		// The same-model request reuses the main request's payload. Routes use Pi's neutral
 		// thinking option, translated by each provider to its native wire format.
+		// Claude Code reads main's cached prefix but writes no cache for the side-only suffix.
 		const res = same
-			? await ctx.modelRegistry.complete(model, context, options)
-			: await ctx.modelRegistry.streamSimple(model, context, { ...options, reasoning: thinking === "off" ? undefined : thinking, toolChoice: "none" }).result();
+			? await ctx.modelRegistry.complete(model, context, model.api === CLAUDE_CODE_API ? { ...sideOptions, cacheReadPrefix: true } : sideOptions)
+			: await ctx.modelRegistry.streamSimple(model, context, { ...sideOptions, reasoning: thinking === "off" ? undefined : thinking, toolChoice: "none" }).result();
 		let cache: { read: number; expected: number; ok: boolean } | undefined;
 		const expected = aligned?.copiedMain && cachedByMain.get(aligned.copiedMain);
 		if (DEBUG && res.stopReason !== "error" && expected) {
@@ -600,11 +612,21 @@ export default function (pi: ExtensionAPI) {
 			);
 		}
 		const text = res.content.filter((c) => c.type === "text").map((c) => c.text).join("\n").trim();
+		// Recorded in this session only; a session switched since launch is not written to.
+		if (epoch === sessionEpoch) {
+			pi.appendUsage({ kind, provider: model.provider, model: model.id, usage: res.usage });
+			pi.appendEntry("side-call", {
+				kind, provider: model.provider, model: model.id, parentTurnId,
+				latencyMs: Date.now() - t0, response: text, stopReason: res.stopReason,
+			});
+		}
 		const align = aligned?.align ?? { aligned: false as const, why: "independent side request" };
 		return { text, usage: res.usage, stopReason: res.stopReason, error: res.errorMessage, provider: model.provider, model: model.id, thinking, cache, align };
 	}
 
 	let lastLlmMessages: Message[] = [];
+	// Bumped on every session change, so a side call never records into a session it was not launched from.
+	let sessionEpoch = 0;
 
 	type CheckDetails = Partial<Omit<Awaited<ReturnType<typeof fork>>, "text">> & { waiting?: number; settled?: number; line?: string };
 	// Preserve tools, system and thinking as well as messages for cache reuse.
@@ -728,6 +750,7 @@ export default function (pi: ExtensionAPI) {
 
 	pi.on("session_start", (_e, ctx) => {
 		promptCounter++;
+		sessionEpoch++;
 		mainPayload = undefined;
 		lastLlmMessages = [];
 		state = loadState();
@@ -766,6 +789,7 @@ export default function (pi: ExtensionAPI) {
 
 	pi.on("session_shutdown", () => {
 		promptCounter++;
+		sessionEpoch++;
 		inFlight?.abort();
 		inFlight = undefined;
 		if (inboxTimer) clearInterval(inboxTimer);
@@ -833,7 +857,7 @@ export default function (pi: ExtensionAPI) {
 			let outcome = "error";
 			let extra: CheckDetails = {};
 			try {
-				const { text, ...result } = await fork(ctx, lastLlmMessages, detectPrompt(seen, waiting, queueFull), ac.signal);
+				const { text, ...result } = await fork(ctx, lastLlmMessages, detectPrompt(seen, waiting, queueFull), ac.signal, "you_should_know_check");
 				extra = { ...result, waiting: waiting.length };
 				if (ac.signal.aborted || result.stopReason === "aborted") outcome = "aborted";
 				else if (result.stopReason === "error") outcome = "error";
@@ -861,7 +885,7 @@ export default function (pi: ExtensionAPI) {
 							let explanation = p.explanation;
 							if (!explanation) {
 								try {
-									explanation = (await fork(ctx, lastLlmMessages, explainPrompt(p.line), ac.signal)).text || undefined;
+									explanation = (await fork(ctx, lastLlmMessages, explainPrompt(p.line), ac.signal, "you_should_know_explain")).text || undefined;
 								} catch {}
 							}
 							relayToParent({ line: p.line, tag: p.tag, evidence: p.evidence, explanation, from: CHILD_NAME });
@@ -872,7 +896,7 @@ export default function (pi: ExtensionAPI) {
 						if (ctx.mode !== "tui" && !note.explanation) {
 							// The client's "Explain" has nothing to ask, so write the explanation now.
 							try {
-								note.explanation = (await fork(ctx, lastLlmMessages, explainPrompt(p.line), ac.signal)).text || undefined;
+								note.explanation = (await fork(ctx, lastLlmMessages, explainPrompt(p.line), ac.signal, "you_should_know_explain")).text || undefined;
 							} catch {}
 						}
 						notes.push(note);
@@ -912,7 +936,7 @@ export default function (pi: ExtensionAPI) {
 			let outcome = "error";
 			let extra: CheckDetails = {};
 			try {
-				const { text, ...result } = await fork(ctx, messages, settlePrompt(waiting), ac.signal);
+				const { text, ...result } = await fork(ctx, messages, settlePrompt(waiting), ac.signal, "you_should_know_settle");
 				extra = result;
 				if (ac.signal.aborted || result.stopReason === "aborted") outcome = "aborted";
 				else if (result.stopReason === "error") outcome = "error";
@@ -1012,7 +1036,7 @@ export default function (pi: ExtensionAPI) {
 		if (k === "1") {
 			try {
 				if (!n.explanation) ctx.ui.notify("One moment\u2026", "info");
-				const text = n.explanation ?? (await fork(ctx, lastLlmMessages, explainPrompt(n.line), new AbortController().signal)).text;
+				const text = n.explanation ?? (await fork(ctx, lastLlmMessages, explainPrompt(n.line), new AbortController().signal, "you_should_know_explain")).text;
 				const choice = await ctx.ui.custom<"chat" | "dismiss">((tui, theme, _kb, done) => {
 					const c = new Container();
 					const border = new DynamicBorder((s: string) => theme.fg("accent", s));
