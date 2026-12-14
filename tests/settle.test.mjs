@@ -28,32 +28,41 @@ const { default: extension } = await import(process.env.YSK_TEST_SOURCE ?? '../e
 
 const settleDown = () => new Promise((resolve) => setTimeout(resolve, 20));
 const tui = { terminal: { rows: 40 } };
-function open(session) {
+function open(session, api = 'anthropic-messages') {
   const handlers = new Map();
   const replies = [];
   const prompts = [];
   const notices = [];
   const sent = [];
+  // Session entries the extension appends, and the options of each side request.
+  const records = [];
+  const requestOptions = [];
+  const branch = [{ type: 'message', id: 'turn-1' }];
   let widget;
-  extension({ on: (event, handler) => handlers.set(event, handler), registerCommand() {}, registerShortcut() {}, sendUserMessage: (text) => sent.push(text) });
+  extension({
+    on: (event, handler) => handlers.set(event, handler), registerCommand() {}, registerShortcut() {}, sendUserMessage: (text) => sent.push(text),
+    appendUsage: (record) => records.push({ type: 'usage', ...record }),
+    appendEntry: (customType, data) => records.push({ type: 'custom', customType, data }),
+  });
   const ctx = {
     mode: 'tui', hasUI: true, cwd: home, isIdle: () => false,
-    model: { id: 'fixture', provider: 'fixture', api: 'anthropic-messages' },
+    model: { id: 'fixture', provider: 'fixture', api },
     getSystemPrompt: () => 'system',
-    modelRegistry: { complete: async (_model, context, options) => {
+    modelRegistry: { complete: async (model, context, options) => {
       prompts.push(context.messages.at(-1).content[0].text);
+      requestOptions.push(options);
       options.onPayload({ model: 'fixture', messages: context.messages });
       const text = await (replies.shift() ?? 'learn: none');
-      return { content: [{ type: 'text', text }], usage: { cacheRead: 1200, cacheWrite: 0 }, stopReason: 'stop' };
+      return { content: [{ type: 'thinking', thinking: 'hidden' }, { type: 'text', text }], usage: { cacheRead: 1200, cacheWrite: 0 }, stopReason: 'stop', model: model.id };
     } },
-    sessionManager: { getSessionDir: () => home, getSessionId: () => session },
+    sessionManager: { getSessionDir: () => home, getSessionId: () => session, getBranch: () => [...branch] },
     ui: { notify: (message) => notices.push(message), setWidget: (_name, value) => { widget = value; } },
   };
   handlers.get('session_start')({}, ctx);
   let turn = 0;
   const llm = { llmMessages: [{ role: 'user', content: [{ type: 'text', text: 'work' }] }] };
   return {
-    replies, prompts, notices, sent,
+    replies, prompts, notices, sent, records, requestOptions, branch,
     main: (messages, cached) => {
       handlers.get('before_provider_request')({ payload: { model: 'fixture', messages } });
       handlers.get('message_end')({ message: { role: 'assistant', usage: { cacheRead: cached, cacheWrite: 0 } } });
@@ -245,4 +254,69 @@ test('Ask agent sends the explanation the open note shows', async () => {
   await s.click(3, s.lines().length - 1);
   assert.deepEqual(s.sent, ['Here is a note offered by a side agent:\n> Heads up \u00b7 The agent skipped a step.\n>\n> Written when the note was opened.']);
   s.close();
+});
+
+const sideCalls = (s) => s.records.filter((r) => r.type === 'custom').map((r) => r.data);
+
+test('every check, settle and explanation records its usage, then a side-call entry, in this session', async () => {
+  const s = open('side-call-records');
+  const pending = Promise.withResolvers();
+  s.replies.push(pending.promise);
+  await s.turns(6);
+  // A message that arrives while the check runs does not change the turn it belongs to.
+  s.branch.push({ type: 'custom', id: 'not-a-message' }, { type: 'message', id: 'turn-2' });
+  pending.resolve('learn: A side call raised this note.\ntag: Heads up');
+  await settleDown();
+  s.replies.push('An explanation.');
+  await s.click(3, 0);
+  s.replies.push('settled: none');
+  await s.turns(1);
+  await s.end();
+  assert.deepEqual(s.records.map((r) => r.type === 'usage' ? `usage:${r.kind}` : `${r.customType}:${r.data.kind}`), [
+    'usage:you_should_know_check', 'side-call:you_should_know_check',
+    'usage:you_should_know_explain', 'side-call:you_should_know_explain',
+    'usage:you_should_know_settle', 'side-call:you_should_know_settle',
+  ]);
+  assert.deepEqual(s.records[0], { type: 'usage', kind: 'you_should_know_check', provider: 'fixture', model: 'fixture', usage: { cacheRead: 1200, cacheWrite: 0 } });
+  const [check, explanation, settled] = sideCalls(s);
+  assert.equal(typeof check.latencyMs, 'number');
+  assert.deepEqual({ ...check, latencyMs: 0 }, {
+    kind: 'you_should_know_check', provider: 'fixture', model: 'fixture', parentTurnId: 'turn-1',
+    latencyMs: 0, response: 'learn: A side call raised this note.\ntag: Heads up', stopReason: 'stop',
+  });
+  assert.equal(explanation.parentTurnId, 'turn-2');
+  assert.equal(explanation.response, 'An explanation.');
+  assert.equal(settled.response, 'settled: none');
+  s.close();
+});
+
+test('a side call that finishes after a session change records nothing', async () => {
+  const s = open('side-call-restart');
+  const pending = Promise.withResolvers();
+  s.replies.push(pending.promise);
+  await s.turns(6);
+  s.restart();
+  pending.resolve('learn: none');
+  await settleDown();
+  assert.deepEqual(s.records, []);
+  s.close();
+});
+
+test('side requests read main cache without writing or replacing main state', async () => {
+  // Claude Code reads the cached prefix only; Anthropic does not touch main's message thread.
+  const claudeCode = open('claude-code-options', 'claude-code-stream-json');
+  await claudeCode.turns(6);
+  assert.equal(claudeCode.requestOptions[0].cacheReadPrefix, true);
+  assert.equal(claudeCode.requestOptions[0].disableContinuation, undefined);
+  claudeCode.close();
+  const anthropic = open('anthropic-options');
+  await anthropic.turns(6);
+  assert.equal(anthropic.requestOptions[0].disableContinuation, true);
+  assert.equal(anthropic.requestOptions[0].cacheReadPrefix, undefined);
+  anthropic.close();
+  const openai = open('openai-options', 'openai-responses');
+  await openai.turns(6);
+  assert.equal(openai.requestOptions[0].disableContinuation, undefined);
+  assert.equal(openai.requestOptions[0].cacheReadPrefix, undefined);
+  openai.close();
 });
