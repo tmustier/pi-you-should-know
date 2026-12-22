@@ -125,8 +125,10 @@ function log(entry: Record<string, unknown>) {
 }
 
 // ---- output parsing (the CC mod's Cr()) ----
+// `hold` takes a note out of the queue without losing it: "later" was set aside by the user,
+// "sending" was asked during compaction and goes to the agent when that finishes.
 type Tag = "You should know" | "Heads up";
-type Note = { id: string; line: string; tag: Tag; evidence?: string; explanation?: string; from?: string; shownAt: number; promptsSurvived: number; step?: number };
+type Note = { id: string; line: string; tag: Tag; evidence?: string; explanation?: string; from?: string; shownAt: number; promptsSurvived: number; step?: number; hold?: "later" | "sending" };
 type Parsed = { kind: "none" } | { kind: "parse_failed" } | { kind: "line"; line: string; tag: Tag; evidence?: string; explanation?: string };
 const strip = (s: string) => s.replace(/^[\s>*_`"'\u201C\u201D\u2018\u2019-]+/, "");
 function parse(text: string): Parsed {
@@ -242,19 +244,18 @@ function linkEvidence(evidence: string, cwd: string) {
 	return `\x1b]8;;${pathToFileURL(file).href}\x1b\\${m[0]}\x1b]8;;\x1b\\${evidence.slice(m[0].length)}`;
 }
 
-type Act = "explain" | "ask" | "dismiss" | "undo" | "more";
-const LINE_BUTTONS: Button<"ask" | "dismiss">[] = [
-	{ label: "Ask agent", action: "ask" },
-	{ label: "\u00d7", action: "dismiss", dim: true },
+type Act = "explain" | "ask" | "later" | "dismiss" | "undo" | "more";
+/** A note's answers. A note set aside has no Later; one being sent can only be dismissed. */
+const answerButtons = (n: Note, dismiss: string): Button<"ask" | "later" | "dismiss">[] => [
+	...(n.hold === "sending" ? [] : [{ label: "Ask agent", action: "ask" as const }]),
+	...(n.hold ? [] : [{ label: "Later", action: "later" as const, dim: true }]),
+	{ label: dismiss, action: "dismiss", dim: true },
 ];
 const RETRY_BUTTONS: Button<"explain">[] = [{ label: "Try again", action: "explain" }];
-const EXPLAINED_BUTTONS: Button<"ask" | "dismiss">[] = [
-	{ label: "Ask agent", action: "ask" },
-	{ label: "Dismiss", action: "dismiss", dim: true },
-];
 // The keyboard explanation screen: the same choices, labelled with their keys.
-const EXPLAIN_SCREEN_BUTTONS: Button<"chat" | "dismiss">[] = [
+const EXPLAIN_SCREEN_BUTTONS: Button<"chat" | "later" | "dismiss">[] = [
 	{ label: "2 Ask agent", action: "chat" },
+	{ label: "3 Later", action: "later", dim: true },
 	{ label: "0 Dismiss", action: "dismiss", dim: true },
 ];
 
@@ -289,7 +290,7 @@ const CLIENT_ANSWERS = new Map([
 
 export default function (pi: ExtensionAPI) {
 	let state = loadState();
-	let notes: Note[] = []; // oldest first; /ysk and alt+x act on current(): the open note, else notes[0]
+	let notes: Note[] = []; // oldest first; /ysk and alt+x act on current(): the open note, else the first one not on hold
 	// Fullscreen mouse: which note is open under its line, how far its explanation is scrolled,
 	// the explanation of each note opened so far, and the last undoable answer.
 	let expandedId: string | undefined;
@@ -300,7 +301,12 @@ export default function (pi: ExtensionAPI) {
 		| { status: "shown"; md: Markdown };
 	const views = new Map<string, View>();
 	let undo: { note: Note; index: number; timer: ReturnType<typeof setTimeout> } | undefined;
-	const current = () => notes.find((n) => n.id === expandedId) ?? notes[0];
+	const queued = () => notes.filter((n) => !n.hold);
+	const current = (): Note | undefined => notes.find((n) => n.id === expandedId) ?? queued()[0];
+	// Whether an agent run is active. Pi accepts a message during a run or when idle, but rejects it
+	// during /compact and branch summaries, when it is neither.
+	let running = false;
+	let sendTimer: ReturnType<typeof setInterval> | undefined;
 	let answered = new Map<string, Note>();
 	let inFlight: AbortController | undefined;
 	let inFlightTask: Promise<void> | undefined;
@@ -352,7 +358,7 @@ export default function (pi: ExtensionAPI) {
 	const render = (ctx: ExtensionContext) => {
 		persistNotes(ctx);
 		if (ctx.mode !== "tui") return;
-		if (notes.length <= 1) showAll = false;
+		if (notes.every((n) => n === current())) showAll = false;
 		if (notes.length === 0 && !undo) {
 			ctx.ui.setWidget(WIDGET, undefined);
 			return;
@@ -360,10 +366,10 @@ export default function (pi: ExtensionAPI) {
 		ctx.ui.setWidget(WIDGET, (tui, theme) => notesWidget(ctx, tui, theme));
 	};
 
-	// The current note on one line, then "N more waiting" when others are queued; clicking that
-	// shows every note (no key hint line: alt+x dismisses, /ysk or alt+shift+y responds).
-	// In fullscreen mode each note ends with [Ask agent] [×]; clicking its text opens it to show
-	// its explanation, then the evidence, then Ask agent and Dismiss. An explanation too long for
+	// The current note on one line, then a count of the others ("2 more waiting · 1 for later");
+	// clicking that shows every note (no key hint line: alt+x dismisses, /ysk or alt+shift+y responds).
+	// In fullscreen mode each note ends with [Ask agent] [Later] [×]; clicking its text opens it to show
+	// its explanation, then the evidence, then the same answers. An explanation too long for
 	// the terminal scrolls with the mouse wheel; the note's line and the buttons stay on screen.
 	type Row = { note?: Note; hits?: Hit<Act>[]; opens?: boolean };
 	const notesWidget = (ctx: ExtensionContext, tui: TUI, theme: Theme): Component => {
@@ -381,7 +387,7 @@ export default function (pi: ExtensionAPI) {
 					}
 				};
 				const lead = current();
-				const items: (Note | undefined)[] = showAll ? [...notes] : lead ? [lead] : [];
+				const items: (Note | undefined)[] = showAll ? [...queued(), ...notes.filter((n) => n.hold)] : lead ? [lead] : [];
 				if (undo) items.splice(showAll ? Math.min(undo.index, items.length) : items.length, 0, undefined);
 				for (const n of items) {
 					if (!n) {
@@ -394,13 +400,14 @@ export default function (pi: ExtensionAPI) {
 					const mark = on ? theme.fg("accent", "\u2726 ") : theme.fg("dim", "\u2727 ");
 					const tag = on ? theme.fg("accent", theme.bold(n.tag)) : theme.fg("dim", n.tag);
 					const from = n.from ? theme.fg("dim", ` (${n.from})`) : "";
-					const text = mark + tag + from + theme.fg("dim", " \u00b7 ") + n.line;
+					const text = mark + tag + from + theme.fg("dim", " \u00b7 ") + n.line +
+						(n.hold ? theme.fg("dim", n.hold === "later" ? " (for later)" : " (sends after compaction)") : "");
 					// The text wraps at full width. The buttons follow its last line when they fit there,
 					// otherwise they get a line of their own.
 					const wrapped = wrapTextWithAnsi(text, width);
 					const last = wrapped.at(-1)!;
 					const x = visibleWidth(last);
-					const buttons = layoutButtons(LINE_BUTTONS, width, 2, theme);
+					const buttons = layoutButtons(answerButtons(n, "\u00d7"), width, 2, theme);
 					if (buttons.lines.length === 1 && x + visibleWidth(buttons.lines[0]) <= width) {
 						add(wrapped.slice(0, -1), { note: n, opens: true });
 						add([last + buttons.lines[0]], { note: n, opens: true, hits: buttons.hits[0].map((h) => ({ ...h, x0: h.x0 + x, x1: h.x1 + x })) });
@@ -417,11 +424,15 @@ export default function (pi: ExtensionAPI) {
 					if (n.evidence) add(wrapTextWithAnsi("  " + theme.fg("dim", "Evidence: " + linkEvidence(n.evidence, ctx.cwd)), width), {});
 					body = { at, length: lines.length - at };
 					if (v.status === "writing") continue;
-					const laid = layoutButtons(v.status === "shown" ? EXPLAINED_BUTTONS : RETRY_BUTTONS, width, 2, theme);
+					const laid = layoutButtons(v.status === "shown" ? answerButtons(n, "Dismiss") : RETRY_BUTTONS, width, 2, theme);
 					laid.lines.forEach((l, i) => add([l], { note: n, hits: laid.hits[i] }));
 				}
-				if (notes.length > 1) {
-					const label = showAll ? "Show one" : `${notes.length - 1} more waiting`;
+				const rest = notes.filter((n) => n !== lead);
+				if (rest.length > 0) {
+					const counts = ([[undefined, "more waiting"], ["later", "for later"], ["sending", "sending after compaction"]] as const)
+						.map(([hold, what]) => ({ count: rest.filter((n) => n.hold === hold).length, what }))
+						.filter(({ count }) => count > 0);
+					const label = showAll ? (lead ? "Show one" : "Hide") : counts.map(({ count, what }) => `${count} ${what}`).join(" \u00b7 ");
 					add(["  " + theme.fg("dim", label)], { hits: [{ x0: 2, x1: 2 + visibleWidth(label), action: "more" }] });
 				}
 				bodyMax = 0;
@@ -467,7 +478,7 @@ export default function (pi: ExtensionAPI) {
 	};
 
 	const clearNotes = (ctx: ExtensionContext) => {
-		notes = [];
+		notes = notes.filter((n) => n.hold === "sending");
 		expandedId = undefined;
 		views.clear();
 		render(ctx);
@@ -500,9 +511,48 @@ export default function (pi: ExtensionAPI) {
 		render(ctx);
 	}
 
+	/** Keep a note, but out of the queue, so the next one shows. */
+	function holdNote(ctx: ExtensionContext, n: Note, hold: "later" | "sending") {
+		n.hold = hold;
+		notes = [...notes.filter((x) => x !== n), n];
+		if (expandedId === n.id) expandedId = undefined;
+		engage();
+		render(ctx);
+	}
+
+	/** Send a note to the agent. While Pi cannot take a message, the note stays, and is sent as soon as it can. */
+	function ask(ctx: ExtensionContext, n: Note) {
+		if (running || ctx.isIdle()) {
+			removeNote(ctx, n);
+			chatInMain(n, n.explanation);
+			return;
+		}
+		holdNote(ctx, n, "sending");
+		// Pi has no event for when it accepts messages again: session_compact fires just before that.
+		// agent-default (not a user rule): 2026-12-22. How often to look.
+		sendTimer ??= setInterval(() => sendHeld(ctx), 250);
+		sendTimer.unref?.();
+	}
+	function sendHeld(ctx: ExtensionContext) {
+		if (!running && !ctx.isIdle()) return;
+		clearInterval(sendTimer);
+		sendTimer = undefined;
+		const ready = notes.filter((n) => n.hold === "sending");
+		if (ready.length === 0) return;
+		notes = notes.filter((n) => n.hold !== "sending");
+		for (const n of ready) {
+			views.delete(n.id);
+			if (expandedId === n.id) expandedId = undefined;
+			chatInMain(n, n.explanation);
+		}
+		render(ctx);
+	}
+	pi.on("agent_start", () => { running = true; });
+	pi.on("agent_settled", () => { running = false; });
+
 	/** The notes a side request is asked about, labelled `#1`, `#2`... with how long each has waited. */
 	const waitingNotes = (): Waiting[] =>
-		notes.map((n, i) => ({
+		notes.filter((n) => n.hold !== "sending").map((n, i) => ({
 			label: `#${i + 1}`,
 			id: n.id,
 			line: n.line,
@@ -511,7 +561,7 @@ export default function (pi: ExtensionAPI) {
 
 	/** The main agent dealt with these notes itself: take them off the screen. The note the user has open stays. */
 	function settle(ctx: ExtensionContext, ids: string[], via: "check" | "end") {
-		const gone = notes.filter((n) => ids.includes(n.id) && n.id !== expandedId);
+		const gone = notes.filter((n) => ids.includes(n.id) && n.id !== expandedId && n.hold !== "sending");
 		if (gone.length === 0) return;
 		notes = notes.filter((n) => !gone.includes(n));
 		for (const n of gone) {
@@ -538,10 +588,11 @@ export default function (pi: ExtensionAPI) {
 		if (!n || !notes.includes(n)) return;
 		if (a === "explain") return explain(ctx, n);
 		const explained = views.get(n.id)?.status === "shown";
-		removeNote(ctx, n, a === "dismiss");
 		// The agent is sent the explanation the note shows when it is open.
-		if (a === "ask") chatInMain(n, n.explanation);
-		log({ event: "answer", answer: a === "ask" ? "chat" : "dismiss", via: "mouse", explained, line: n.line, msToAnswer: Date.now() - n.shownAt });
+		if (a === "ask") ask(ctx, n);
+		else if (a === "later") holdNote(ctx, n, "later");
+		else removeNote(ctx, n, true);
+		log({ event: "answer", answer: a === "ask" ? "chat" : a, via: "mouse", explained, line: n.line, msToAnswer: Date.now() - n.shownAt });
 	}
 
 	/** Show an open note's explanation. The check writes one with nearly every note; a note without one gets it written now and keeps it. */
@@ -768,7 +819,8 @@ export default function (pi: ExtensionAPI) {
 			if (file) {
 				const saved: { notes: Note[]; answered: [string, Note | { note: Note }][] } = JSON.parse(readFileSync(file, "utf8"));
 				// Step numbers belong to the process that raised the note.
-				notes = saved.notes.map(({ step: _step, ...n }: Note) => n);
+				// One still held for compaction was never sent, so it is a waiting note again.
+				notes = saved.notes.map(({ step: _step, hold, ...n }: Note) => (hold === "later" ? { ...n, hold } : n));
 				answered = new Map(saved.answered.map(([id, entry]) => [id, "note" in entry ? entry.note : entry]));
 			}
 		} catch (error) {
@@ -781,6 +833,8 @@ export default function (pi: ExtensionAPI) {
 		render(ctx);
 		if (inboxTimer) clearInterval(inboxTimer);
 		inboxTimer = undefined;
+		clearInterval(sendTimer);
+		sendTimer = undefined;
 		if (ctx.hasUI) {
 			inboxTimer = setInterval(() => drainInbox(ctx), 2000);
 			inboxTimer.unref?.();
@@ -794,6 +848,8 @@ export default function (pi: ExtensionAPI) {
 		inFlight = undefined;
 		if (inboxTimer) clearInterval(inboxTimer);
 		inboxTimer = undefined;
+		clearInterval(sendTimer);
+		sendTimer = undefined;
 	});
 
 	// T3 accepts notices between turns.
@@ -808,13 +864,13 @@ export default function (pi: ExtensionAPI) {
 
 	// A note that survives PROMPTS_SURVIVED user prompts unanswered counts as ignored (for backoff),
 	// but stays queued until you answer or dismiss it. In the terminal only notes on screen count:
-	// the current one, or all of them while "N more waiting" is open.
+	// the current one, or the whole queue while "N more waiting" is open.
 	// Unanswered notes count in RPC clients too. Extension commands are not user prompts.
 	pi.on("input", (e, ctx) => {
 		if (e.source === "extension" || e.text.trim().startsWith("/ysk")) return;
 		promptCounter++;
 		let changed = false;
-		const visible = ctx.mode === "tui" && !showAll ? notes.filter((n) => n === current()) : notes;
+		const visible = ctx.mode === "tui" && !showAll ? notes.filter((n) => n === current() && !n.hold) : queued();
 		for (const n of visible) {
 			n.promptsSurvived++;
 			if (n.promptsSurvived !== PROMPTS_SURVIVED) continue;
@@ -847,7 +903,7 @@ export default function (pi: ExtensionAPI) {
 		const seen = [...state.seen];
 		// RPC clients show and answer notes themselves, so only the terminal settles notes.
 		const waiting = ctx.mode === "tui" ? waitingNotes() : [];
-		const queueFull = ctx.mode === "tui" && notes.length >= MAX_NOTES;
+		const queueFull = ctx.mode === "tui" && queued().length >= MAX_NOTES;
 		const raisedAt = turnCount;
 		askedAtTurn = turnCount;
 		const t0 = Date.now();
@@ -870,7 +926,7 @@ export default function (pi: ExtensionAPI) {
 					const p = parse(text);
 					if (p.kind !== "line") outcome = p.kind;
 					else if ([...seen, ...waiting.map((n) => n.line)].some((x) => norm(x) === norm(p.line))) outcome = "deduped";
-					else if (ctx.mode === "tui" && !CHILD_INBOX && notes.length >= MAX_NOTES) {
+					else if (ctx.mode === "tui" && !CHILD_INBOX && queued().length >= MAX_NOTES) {
 						// Not added to seen, so a later check can raise it once there is room.
 						outcome = "queue_full";
 						extra.line = p.line;
@@ -927,7 +983,7 @@ export default function (pi: ExtensionAPI) {
 		inFlightTask = (async () => {
 			await pending;
 			if (askedAt !== promptCounter || turn !== turnCount || !state.enabled ||
-				inFlight || notes.length === 0 || askedAtTurn === turnCount) return;
+				inFlight || waitingNotes().length === 0 || askedAtTurn === turnCount) return;
 			const ac = new AbortController();
 			inFlight = ac;
 			askedAtTurn = turnCount;
@@ -1026,18 +1082,34 @@ export default function (pi: ExtensionAPI) {
 			ctx.ui.notify("Answer notes where your client shows them.", "info");
 			return;
 		}
-		const n = current();
-		const options = ["1 Explain", "2 Ask agent", "0 Dismiss"];
+		let n = arg === "later" ? undefined : current();
+		if (!n) {
+			// Nothing in the queue, or /ysk later: go to the notes set aside.
+			const later = notes.filter((x) => x.hold === "later");
+			if (later.length > 1) {
+				const lines = later.map((x, i) => `${i + 1} ${x.line}`);
+				const pick = await ctx.ui.select("Notes for later", lines);
+				if (!pick) return;
+				n = later[lines.indexOf(pick)];
+			} else n = later[0];
+			if (!n) {
+				ctx.ui.notify(arg === "later" ? "No notes for later." : "Your note will be sent to the agent after compaction.", "info");
+				return;
+			}
+		}
+		const options = ["1 Explain", ...(n.hold === "sending" ? [] : ["2 Ask agent"]), ...(n.hold ? [] : ["3 Later"]), "0 Dismiss"];
 		const pick = await ctx.ui.select(`${n.tag} \u00b7 ${n.line}`, options);
 		if (!pick || !notes.includes(n)) return;
-		removeNote(ctx, n);
 		const k = pick[0];
-		log({ event: "answer", answer: { "1": "learn_more", "2": "chat", "0": "dismiss" }[k], line: n.line, msToAnswer: Date.now() - n.shownAt });
+		if (k === "2") ask(ctx, n);
+		else if (k === "3") holdNote(ctx, n, "later");
+		else removeNote(ctx, n);
+		log({ event: "answer", answer: { "1": "learn_more", "2": "chat", "3": "later", "0": "dismiss" }[k], line: n.line, msToAnswer: Date.now() - n.shownAt });
 		if (k === "1") {
 			try {
 				if (!n.explanation) ctx.ui.notify("One moment\u2026", "info");
 				const text = n.explanation ?? (await fork(ctx, lastLlmMessages, explainPrompt(n.line), new AbortController().signal, "you_should_know_explain")).text;
-				const choice = await ctx.ui.custom<"chat" | "dismiss">((tui, theme, _kb, done) => {
+				const choice = await ctx.ui.custom<"chat" | "later" | "dismiss">((tui, theme, _kb, done) => {
 					const c = new Container();
 					const border = new DynamicBorder((s: string) => theme.fg("accent", s));
 					const md = new Markdown(text, 1, 1, getMarkdownTheme());
@@ -1074,6 +1146,7 @@ export default function (pi: ExtensionAPI) {
 						handleMouse: (e: TuiMouseEvent) => c.handleMouse(e),
 						handleInput: (d: string) => {
 							if (d === "2") done("chat");
+							else if (d === "3") done("later");
 							else if (d === "0" || matchesKey(d, "enter") || matchesKey(d, "escape")) done("dismiss");
 							else if (matchesKey(d, "up")) scroll(-1);
 							else if (matchesKey(d, "down")) scroll(1);
@@ -1081,11 +1154,13 @@ export default function (pi: ExtensionAPI) {
 					};
 				});
 				log({ event: "explained", answer: choice, line: n.line });
-				if (choice === "chat") chatInMain(n, text);
+				n.explanation ??= text;
+				if (choice === "chat") ask(ctx, n);
+				else if (choice === "later") holdNote(ctx, n, "later");
 			} catch (err) {
 				ctx.ui.notify(`Couldn’t write that explanation: ${err}`, "error");
 			}
-		} else if (k === "2") chatInMain(n, n.explanation);
+		}
 	}
 
 	// One keystroke: dismiss the current note, no menu.
@@ -1096,10 +1171,18 @@ export default function (pi: ExtensionAPI) {
 		log({ event: "answer", answer: "dismiss", via: "alt+x", line: n.line, msToAnswer: Date.now() - n.shownAt });
 	}
 
+	function quickLater(ctx: ExtensionContext) {
+		const n = current();
+		if (!n || n.hold) return;
+		holdNote(ctx, n, "later");
+		log({ event: "answer", answer: "later", via: "alt+shift+x", line: n.line, msToAnswer: Date.now() - n.shownAt });
+	}
+
 	pi.registerCommand("ysk", {
-		description: "You should know: respond to the current note (/ysk on|off|status|test)",
+		description: "You should know: respond to the current note (/ysk later|on|off|status|test)",
 		handler: async (args, ctx) => respond(ctx, args?.trim() || undefined),
 	});
 	pi.registerShortcut("alt+shift+y", { description: "You should know: respond to the current note", handler: (ctx) => respond(ctx) });
 	pi.registerShortcut("alt+x", { description: "You should know: dismiss the top note", handler: (ctx) => quickDismiss(ctx) });
+	pi.registerShortcut("alt+shift+x", { description: "You should know: keep the top note for later", handler: (ctx) => quickLater(ctx) });
 }

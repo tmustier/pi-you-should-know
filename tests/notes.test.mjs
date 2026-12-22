@@ -91,13 +91,13 @@ test('each note ends with Ask agent and × buttons that answer it in one click',
     widget.handleMouse({ type: 'click', button: 'left', x: lines[y].indexOf(label) + 1, y });
   };
   await command('test', ctx);
-  assert.match(widget.render(100)[0], /This is a test note from \/ysk test\. {2}\[Ask agent\] {2}\[×\]$/);
+  assert.match(widget.render(100)[0], /This is a test note from \/ysk test\. {2}\[Ask agent\] {2}\[Later\] {2}\[×\]$/);
   // One click on the note's text opens it with its explanation, then the evidence, then the buttons.
   click('test note', 'Heads up');
   assert.deepEqual(widget.render(100).slice(1).map((line) => line.trim()), [
     'Nothing is wrong. This note only checks that notes reach your screen.',
     'Evidence: /ysk test',
-    '[Ask agent]  [Dismiss]',
+    '[Ask agent]  [Later]  [Dismiss]',
   ]);
   click('test note', '[Ask agent]');
   assert.equal(sent.length, 1);
@@ -114,20 +114,20 @@ test('each note ends with Ask agent and × buttons that answer it in one click',
   for (const width of [20, 30, 35, 40]) {
     const lines = widget.render(width).filter((line) => !line.includes('Undo'));
     assert.ok(lines.every((line) => line.length <= width));
-    assert.ok(lines[0].length > width - '  [Ask agent]  [×]'.length);
-    const text = lines.join(' ').replace(/\[Ask agent\]|\[×\]/g, '').replace(/\s+/g, ' ').trim();
+    assert.ok(lines[0].length > width - '  [Ask agent]  [Later]  [×]'.length);
+    const text = lines.join(' ').replace(/\[Ask agent\]|\[Later\]|\[×\]/g, '').replace(/\s+/g, ' ').trim();
     assert.equal(text, '✦ Heads up · This is a test note from /ysk test.');
   }
-  const wrapped = widget.render(35);
-  assert.match(wrapped.at(-2), /test\.  \[Ask agent\]  \[×\]$/);
+  const wrapped = widget.render(44);
+  assert.match(wrapped.at(-2), /test\.  \[Ask agent\]  \[Later\]  \[×\]$/);
   const narrow = widget.render(50);
-  assert.deepEqual(narrow.slice(0, 2), ['✦ Heads up · This is a test note from /ysk test.', '  [Ask agent]  [×]']);
+  assert.deepEqual(narrow.slice(0, 2), ['✦ Heads up · This is a test note from /ysk test.', '  [Ask agent]  [Later]  [×]']);
   widget.handleMouse({ type: 'click', button: 'left', x: narrow[1].indexOf('[×]') + 1, y: 1 });
   assert.deepEqual(widget.render(50), ['  Dismissed · Undo']);
   for (const key of ['2', '0', '\r', '\u001b']) {
     await command('test', ctx);
     ctx.ui.select = async (_title, options) => {
-      assert.deepEqual(options, ['1 Explain', '2 Ask agent', '0 Dismiss']);
+      assert.deepEqual(options, ['1 Explain', '2 Ask agent', '3 Later', '0 Dismiss']);
       return options[0];
     };
     ctx.ui.custom = async (factory) => new Promise((done) => {
@@ -175,7 +175,7 @@ test('an explanation too long for the terminal scrolls, and its buttons stay on 
   assert.match(lines[0], /A long note\./);
   assert.equal(lines[1].trim(), 'Point 1.');
   assert.match(lines.at(-2), /^ {2}Lines 1–7 of \d+ · scroll to read the rest$/);
-  assert.equal(lines.at(-1).trim(), '[Ask agent]  [Dismiss]');
+  assert.equal(lines.at(-1).trim(), '[Ask agent]  [Later]  [Dismiss]');
   // Scrolling to the end shows every line of the explanation and then the evidence.
   const seen = new Set();
   for (let i = 0; i < 40; i++) {
@@ -205,7 +205,7 @@ test('an explanation too long for the terminal scrolls, and its buttons stay on 
     const where = () => screen.render(100).find((line) => line.includes('to read the rest')).trim();
     assert.equal(screen.render(100).length, 8);
     assert.equal(where().replace(/of \d+/, 'of N'), 'Lines 1–5 of N · ↑↓ to read the rest');
-    assert.equal(screen.render(100).at(-1).trim(), '[2 Ask agent]  [0 Dismiss]');
+    assert.equal(screen.render(100).at(-1).trim(), '[2 Ask agent]  [3 Later]  [0 Dismiss]');
     screen.handleInput('\u001b[B');
     screen.handleInput('\u001b[B');
     assert.match(where(), /^Lines 3–7 /);

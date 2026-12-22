@@ -39,13 +39,14 @@ function open(session, api = 'anthropic-messages') {
   const requestOptions = [];
   const branch = [{ type: 'message', id: 'turn-1' }];
   let widget;
+  let idle = false;
   extension({
     on: (event, handler) => handlers.set(event, handler), registerCommand() {}, registerShortcut() {}, sendUserMessage: (text) => sent.push(text),
     appendUsage: (record) => records.push({ type: 'usage', ...record }),
     appendEntry: (customType, data) => records.push({ type: 'custom', customType, data }),
   });
   const ctx = {
-    mode: 'tui', hasUI: true, cwd: home, isIdle: () => false,
+    mode: 'tui', hasUI: true, cwd: home, isIdle: () => idle,
     model: { id: 'fixture', provider: 'fixture', api },
     getSystemPrompt: () => 'system',
     modelRegistry: { complete: async (model, context, options) => {
@@ -59,6 +60,7 @@ function open(session, api = 'anthropic-messages') {
     ui: { notify: (message) => notices.push(message), setWidget: (_name, value) => { widget = value; } },
   };
   handlers.get('session_start')({}, ctx);
+  handlers.get('agent_start')({}, ctx);
   let turn = 0;
   const llm = { llmMessages: [{ role: 'user', content: [{ type: 'text', text: 'work' }] }] };
   return {
@@ -83,11 +85,24 @@ function open(session, api = 'anthropic-messages') {
       component.handleMouse({ type: 'click', button: 'left', x, y });
       await settleDown();
     },
+    // /compact: the run has settled, but Pi is not idle until the summary is written.
+    compact: () => { handlers.get('agent_settled')({}, ctx); idle = false; },
+    compacted: async () => { idle = true; await new Promise((resolve) => setTimeout(resolve, 300)); },
+    press: async (text, label) => {
+      const lines = widget(tui, { fg: (_n, t) => t, bold: (t) => t }).render(200);
+      const y = lines.findIndex((line) => line.includes(text) && line.includes(label));
+      assert.ok(y >= 0, `no ${label} on ${text}:\n${lines.join('\n')}`);
+      const component = widget(tui, { fg: (_n, t) => t, bold: (t) => t });
+      component.render(200);
+      component.handleMouse({ type: 'click', button: 'left', x: lines[y].indexOf(label) + 1, y });
+      await settleDown();
+    },
     close: () => handlers.get('session_shutdown')({}, ctx),
   };
 }
 // Every note line ends with its one-click answers.
-const B = '  [Ask agent]  [\u00d7]';
+const B = '  [Ask agent]  [Later]  [\u00d7]';
+const HELD = ' (for later)  [Ask agent]  [\u00d7]';
 const note = (line) => `learn: ${line}\ntag: Heads up\nevidence: none\nexplain: **${line}**`;
 const events = () => readFileSync(join(home, '.pi/agent/you-should-know/checks.jsonl'), 'utf8').trim().split('\n').map((l) => JSON.parse(l));
 
@@ -234,7 +249,7 @@ test('opening a note without an explanation writes one, and a failure can be ret
   assert.equal(s.lines().at(-1).trim(), '[Try again]');
   s.replies.push('The explanation is available now.');
   await s.click(3, s.lines().length - 1);
-  assert.deepEqual(s.lines().slice(1).map((line) => line.trim()), ['The explanation is available now.', '[Ask agent]  [Dismiss]']);
+  assert.deepEqual(s.lines().slice(1).map((line) => line.trim()), ['The explanation is available now.', '[Ask agent]  [Later]  [Dismiss]']);
   // Closing and reopening the note shows the same explanation without asking again.
   const asked = s.prompts.length;
   await s.click(3, 0);
@@ -319,4 +334,45 @@ test('side requests read main cache without writing or replacing main state', as
   assert.equal(openai.requestOptions[0].disableContinuation, undefined);
   assert.equal(openai.requestOptions[0].cacheReadPrefix, undefined);
   openai.close();
+});
+
+test('Later moves on to the next note, keeps the first across a restart and makes room for new ones', async () => {
+  const s = open('later');
+  for (let i = 1; i <= 5; i++) s.replies.push(note(`Later ${i}.`));
+  await s.turns(30);
+  await s.press('Later 1.', '[Later]');
+  assert.deepEqual(s.lines(), ['\u2726 Heads up \u00b7 Later 2.' + B, '  3 more waiting \u00b7 1 for later']);
+  s.replies.push('settled: none\n' + note('Later 6.'));
+  await s.turns(6);
+  assert.match(s.prompts.at(-1), /Later 1\./, 'the agent can still settle it');
+  assert.equal(s.lines()[1], '  4 more waiting \u00b7 1 for later');
+  s.restart();
+  assert.equal(s.lines()[1], '  4 more waiting \u00b7 1 for later');
+  for (const i of [2, 3, 4, 5, 6]) await s.press(`Later ${i}.`, '[\u00d7]');
+  assert.ok(s.lines().includes('  1 for later'));
+  await s.press('1 for later', '1 for later');
+  assert.ok(s.lines().includes('\u2727 Heads up \u00b7 Later 1.' + HELD));
+  await s.press('Later 1.', '[Ask agent]');
+  assert.match(s.sent[0], /Later 1\./);
+  s.close();
+});
+
+test('Ask agent during compaction keeps the note and sends it once when compaction finishes', async () => {
+  const s = open('ask-while-compacting');
+  s.replies.push(note('Asked while compacting.'));
+  await s.turns(6);
+  s.compact();
+  await s.press('Asked while compacting.', '[Ask agent]');
+  assert.deepEqual(s.lines(), ['  1 sending after compaction']);
+  // Quitting before it was sent brings it back as a waiting note.
+  s.restart();
+  assert.deepEqual(s.lines(), ['\u2726 Heads up \u00b7 Asked while compacting.' + B]);
+  await s.press('Asked while compacting.', '[Ask agent]');
+  await new Promise((resolve) => setTimeout(resolve, 300));
+  assert.deepEqual(s.sent, []);
+  await s.compacted();
+  await s.compacted();
+  assert.equal(s.sent.length, 1);
+  assert.deepEqual(s.lines(), []);
+  s.close();
 });
