@@ -634,7 +634,9 @@ export default function (pi: ExtensionAPI) {
 		const context: Context = { messages, ...(hasSystem ? {} : { systemPrompt: ctx.getSystemPrompt() }) };
 		let aligned: Aligned | undefined;
 		const options = {
-			signal, sessionId: ctx.sessionManager.getSessionId(),
+			// Claude Code keeps one running process per session ID. A side call that named the
+			// session would replace the working agent's process, so it runs without one.
+			signal, ...(model.api === CLAUDE_CODE_API ? {} : { sessionId: ctx.sessionManager.getSessionId() }),
 			onPayload: (p: unknown) => {
 				// Cache alignment copies the main request (tools, system, thinking), so it must
 				// not overwrite a routed model's converted history or its own thinking setting.
@@ -648,9 +650,8 @@ export default function (pi: ExtensionAPI) {
 		const sideOptions = model.api === "anthropic-messages" ? { ...options, disableContinuation: true } : options;
 		// The same-model request reuses the main request's payload. Routes use Pi's neutral
 		// thinking option, translated by each provider to its native wire format.
-		// Claude Code reads main's cached prefix but writes no cache for the side-only suffix.
 		const res = same
-			? await ctx.modelRegistry.complete(model, context, model.api === CLAUDE_CODE_API ? { ...sideOptions, cacheReadPrefix: true } : sideOptions)
+			? await ctx.modelRegistry.complete(model, context, sideOptions)
 			: await ctx.modelRegistry.streamSimple(model, context, { ...sideOptions, reasoning: thinking === "off" ? undefined : thinking, toolChoice: "none" }).result();
 		let cache: { read: number; expected: number; ok: boolean } | undefined;
 		const expected = aligned?.copiedMain && cachedByMain.get(aligned.copiedMain);

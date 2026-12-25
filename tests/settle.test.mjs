@@ -332,21 +332,22 @@ test('a side call that finishes after a session change records nothing', async (
 });
 
 test('side requests read main cache without writing or replacing main state', async () => {
-  // Claude Code reads the cached prefix only; Anthropic does not touch main's message thread.
+  // Claude Code gets no session ID, so the check cannot replace the working agent's process;
+  // Anthropic does not touch main's message thread.
   const claudeCode = open('claude-code-options', 'claude-code-stream-json');
   await claudeCode.turns(6);
-  assert.equal(claudeCode.requestOptions[0].cacheReadPrefix, true);
+  assert.equal(claudeCode.requestOptions[0].sessionId, undefined);
   assert.equal(claudeCode.requestOptions[0].disableContinuation, undefined);
   claudeCode.close();
   const anthropic = open('anthropic-options');
   await anthropic.turns(6);
   assert.equal(anthropic.requestOptions[0].disableContinuation, true);
-  assert.equal(anthropic.requestOptions[0].cacheReadPrefix, undefined);
+  assert.equal(anthropic.requestOptions[0].sessionId, 'anthropic-options');
   anthropic.close();
   const openai = open('openai-options', 'openai-responses');
   await openai.turns(6);
   assert.equal(openai.requestOptions[0].disableContinuation, undefined);
-  assert.equal(openai.requestOptions[0].cacheReadPrefix, undefined);
+  assert.equal(openai.requestOptions[0].sessionId, 'openai-options');
   openai.close();
 });
 
