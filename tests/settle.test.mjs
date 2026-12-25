@@ -66,9 +66,11 @@ function open(session, api = 'anthropic-messages') {
   return {
     replies, prompts, notices, sent, records, requestOptions, branch,
     main: (messages, cached) => {
-      handlers.get('before_provider_request')({ payload: { model: 'fixture', messages } });
+      handlers.get('before_provider_request')({ payload: { model: 'fixture', messages } }, ctx);
       handlers.get('message_end')({ message: { role: 'assistant', usage: { cacheRead: cached, cacheWrite: 0 } } });
     },
+    // The same model id served by another provider, whose requests have another format.
+    switchProvider: (provider, nextApi) => { ctx.model = { ...ctx.model, provider, api: nextApi }; },
     input: () => handlers.get('input')({ source: 'tui', text: 'new work' }, ctx),
     restart: () => handlers.get('session_start')({}, ctx),
     // Pi numbers turns within a run; a check runs on every sixth.
@@ -302,6 +304,18 @@ test('every check, settle and explanation records its usage, then a side-call en
   assert.equal(explanation.parentTurnId, 'turn-2');
   assert.equal(explanation.response, 'An explanation.');
   assert.equal(settled.response, 'settled: none');
+  s.close();
+});
+
+test('a main request sent through another provider is not copied into a check', async () => {
+  const s = open('provider-switch', 'claude-code-stream-json');
+  s.main([{ role: 'user', content: [{ type: 'text', text: 'work' }] }], 1200);
+  await s.turns(6);
+  assert.equal(events().findLast((e) => e.event === 'check').align.aligned, true);
+  // Same model id, now on Anthropic's own API: Claude Code's request must not be reused there.
+  s.switchProvider('fixture', 'anthropic-messages');
+  await s.turns(6);
+  assert.deepEqual(events().findLast((e) => e.event === 'check').align, { aligned: false, why: 'provider differs' });
   s.close();
 });
 

@@ -638,7 +638,7 @@ export default function (pi: ExtensionAPI) {
 			onPayload: (p: unknown) => {
 				// Cache alignment copies the main request (tools, system, thinking), so it must
 				// not overwrite a routed model's converted history or its own thinking setting.
-				if (same) aligned = alignWithMain(payload(p));
+				if (same) aligned = alignWithMain(payload(p), model);
 				const sent = aligned?.payload ?? p;
 				if (isObject(sent)) forkPayloads.add(sent);
 				return aligned?.payload;
@@ -682,11 +682,17 @@ export default function (pi: ExtensionAPI) {
 	type CheckDetails = Partial<Omit<Awaited<ReturnType<typeof fork>>, "text">> & { waiting?: number; settled?: number; line?: string };
 	// Preserve tools, system and thinking as well as messages for cache reuse.
 	let mainPayload: Payload | undefined;
+	// The provider and API the main request went to. Two providers can serve one model id in
+	// different request formats (claude-code and anthropic), so the id alone does not show
+	// that a request can be copied.
+	let mainRoute: string | undefined;
+	const routeOf = (model: { provider: string; api: string } | undefined) => model && `${model.provider}\n${model.api}`;
 	const forkPayloads = new WeakSet<object>();
-	pi.on("before_provider_request", (e) => {
+	pi.on("before_provider_request", (e, ctx) => {
 		const p = e.payload;
 		if (isObject(p) && forkPayloads.has(p)) return;
 		mainPayload = payload(p);
+		mainRoute = routeOf(ctx.model);
 	});
 
 	// Compare cache usage only when the fork retained the entire main prefix.
@@ -698,9 +704,10 @@ export default function (pi: ExtensionAPI) {
 
 	// Keep main's cache markers: moving them beyond Anthropic's lookback window loses
 	// the cached prefix. New messages and the side prompt remain unmarked.
-	const alignWithMain = (f: Payload | undefined): Aligned => {
+	const alignWithMain = (f: Payload | undefined, model: { provider: string; api: string }): Aligned => {
 		const main = mainPayload;
 		if (!main || !f) return { align: { aligned: false, why: "no main payload" } };
+		if (mainRoute !== routeOf(model)) return { align: { aligned: false, why: "provider differs" } };
 		if (main.model !== f.model) return { align: { aligned: false, why: "model differs" } };
 		if (main.input && f.input) return {
 			payload: { ...main, input: f.input }, align: { aligned: true, format: "responses" },
@@ -803,6 +810,7 @@ export default function (pi: ExtensionAPI) {
 		promptCounter++;
 		sessionEpoch++;
 		mainPayload = undefined;
+		mainRoute = undefined;
 		lastLlmMessages = [];
 		state = loadState();
 		queuedRelays.clear();
