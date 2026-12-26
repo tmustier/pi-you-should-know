@@ -275,7 +275,7 @@ type Aligned =
 	| { align: { aligned: false; why: string }; payload?: never; copiedMain?: never }
 	| { align: { aligned: true } & (
 		{ format: "messages"; mainLen: number; forkLen: number; lead: number; common: number } |
-		{ format: "responses" }
+		{ format: "responses"; mainLen: number; forkLen: number; lead: number; common: number }
 	); payload: Payload; copiedMain?: Payload };
 
 // Each side request is recorded in the session as usage plus a `side-call` entry of this kind.
@@ -710,10 +710,26 @@ export default function (pi: ExtensionAPI) {
 		if (!main || !f) return { align: { aligned: false, why: "no main payload" } };
 		if (mainRoute !== routeOf(model)) return { align: { aligned: false, why: "provider differs" } };
 		if (main.model !== f.model) return { align: { aligned: false, why: "model differs" } };
-		if (main.input && f.input) return {
-			payload: { ...main, input: f.input }, align: { aligned: true, format: "responses" },
-			copiedMain: JSON.stringify(main.input) === JSON.stringify(f.input.slice(0, main.input.length)) ? main : undefined,
-		};
+		if (main.input && f.input) {
+			// Responses-style APIs cache by prefix, so the request must begin with main's items as
+			// sent. A provider may put items in front that this request's own conversion does not
+			// make (the Codex provider declares the tools in a leading item), so line the two up
+			// and keep main's. The question, last, never matches.
+			const key = (item: unknown) => JSON.stringify(item);
+			let lead = 0, common = 0;
+			for (let start = 0; start < main.input.length && common < main.input.length - start; start++) {
+				let matched = 0;
+				while (start + matched < main.input.length && matched < f.input.length - 1 &&
+					key(main.input[start + matched]) === key(f.input[matched])) matched++;
+				if (matched > common) { lead = start; common = matched; }
+			}
+			const align = { aligned: true as const, format: "responses" as const, mainLen: main.input.length, forkLen: f.input.length, lead, common };
+			if (common === 0) return { payload: { ...main, input: f.input }, align };
+			// The check only answers in text. Main's tools stay declared, because they are part of
+			// the cached prefix, but the model may not call them.
+			return { payload: { ...main, input: [...main.input.slice(0, lead + common), ...f.input.slice(common)], tool_choice: "none" }, align,
+				copiedMain: lead + common === main.input.length ? main : undefined };
+		}
 		if (!main.messages || !f.messages) return { align: { aligned: false, why: "no message list" } };
 		const mainMsgs = main.messages;
 		const forkMsgs = f.messages.map(unmark);

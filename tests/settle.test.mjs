@@ -37,6 +37,7 @@ function open(session, api = 'anthropic-messages') {
   // Session entries the extension appends, and the options of each side request.
   const records = [];
   const requestOptions = [];
+  const sentPayloads = [];
   const branch = [{ type: 'message', id: 'turn-1' }];
   let widget;
   let idle = false;
@@ -52,7 +53,11 @@ function open(session, api = 'anthropic-messages') {
     modelRegistry: { complete: async (model, context, options) => {
       prompts.push(context.messages.at(-1).content[0].text);
       requestOptions.push(options);
-      options.onPayload({ model: 'fixture', messages: context.messages });
+      // Responses-style APIs send `input` items; the others send `messages`.
+      const built = api === 'openai-responses'
+        ? { model: 'fixture', input: context.messages.map((m) => ({ role: m.role, content: m.content })) }
+        : { model: 'fixture', messages: context.messages };
+      sentPayloads.push(options.onPayload(built) ?? built);
       const text = await (replies.shift() ?? 'learn: none');
       return { content: [{ type: 'thinking', thinking: 'hidden' }, { type: 'text', text }], usage: { cacheRead: 1200, cacheWrite: 0 }, stopReason: 'stop', model: model.id };
     } },
@@ -64,7 +69,9 @@ function open(session, api = 'anthropic-messages') {
   let turn = 0;
   const llm = { llmMessages: [{ role: 'user', content: [{ type: 'text', text: 'work' }] }] };
   return {
-    replies, prompts, notices, sent, records, requestOptions, branch,
+    replies, prompts, notices, sent, records, requestOptions, sentPayloads, branch,
+    // The main agent's request as the provider sent it.
+    mainRequest: (payload) => handlers.get('before_provider_request')({ payload }, ctx),
     main: (messages, cached) => {
       handlers.get('before_provider_request')({ payload: { model: 'fixture', messages } }, ctx);
       handlers.get('message_end')({ message: { role: 'assistant', usage: { cacheRead: cached, cacheWrite: 0 } } });
@@ -304,6 +311,25 @@ test('every check, settle and explanation records its usage, then a side-call en
   assert.equal(explanation.parentTurnId, 'turn-2');
   assert.equal(explanation.response, 'An explanation.');
   assert.equal(settled.response, 'settled: none');
+  s.close();
+});
+
+test('a check on a Responses API starts with the main request as sent, and may not call its tools', async () => {
+  const s = open('responses-prefix', 'openai-responses');
+  const work = { role: 'user', content: [{ type: 'text', text: 'work' }] };
+  // The Codex provider declares the tools in a leading item that a check's own conversion does not make.
+  const tools = { type: 'additional_tools', role: 'developer', tools: [{ name: 'read' }] };
+  const later = { type: 'function_call', name: 'read' };
+  s.mainRequest({ model: 'fixture', reasoning: { effort: 'low', context: 'all_turns' }, tool_choice: 'auto', input: [tools, work, later] });
+  await s.turns(6);
+  const [sent] = s.sentPayloads;
+  assert.deepEqual(sent.input.slice(0, 2), [tools, work], 'main\'s items first, the leading one included');
+  assert.equal(sent.input.length, 3);
+  assert.match(sent.input[2].content[0].text, /^<system-reminder>This is a side request/);
+  assert.deepEqual(sent.reasoning, { effort: 'low', context: 'all_turns' });
+  assert.equal(sent.tool_choice, 'none');
+  assert.deepEqual(events().findLast((e) => e.event === 'check').align,
+    { aligned: true, format: 'responses', mainLen: 3, forkLen: 2, lead: 1, common: 1 });
   s.close();
 });
 
