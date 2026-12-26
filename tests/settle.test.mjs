@@ -69,7 +69,7 @@ function open(session, api = 'anthropic-messages') {
   let turn = 0;
   const llm = { llmMessages: [{ role: 'user', content: [{ type: 'text', text: 'work' }] }] };
   return {
-    replies, prompts, notices, sent, records, requestOptions, sentPayloads, branch,
+    replies, prompts, notices, sent, records, requestOptions, sentPayloads, branch, llm,
     // The main agent's request as the provider sent it.
     mainRequest: (payload) => handlers.get('before_provider_request')({ payload }, ctx),
     main: (messages, cached) => {
@@ -330,6 +330,29 @@ test('a check on a Responses API starts with the main request as sent, and may n
   assert.equal(sent.tool_choice, 'none');
   assert.deepEqual(events().findLast((e) => e.event === 'check').align,
     { aligned: true, format: 'responses', mainLen: 3, forkLen: 2, lead: 1, common: 1 });
+  s.close();
+});
+
+test('a check keeps the main request as sent when a message in it differs from the check\'s own copy', async () => {
+  const s = open('changed-on-the-way-out', 'claude-code-stream-json');
+  const work = { role: 'user', content: [{ type: 'text', text: 'work' }] };
+  const mark = { type: 'ephemeral', ttl: '1h' };
+  // A subagent's notice was added to the first message on its way out, and two more turns followed
+  // that the check's copy does not have. Claude Code's own note ends the request.
+  const noticed = { role: 'user', content: [{ type: 'text', text: 'work' }, { type: 'text', text: '<subagent-notice>done</subagent-notice>' }] };
+  const reply = { role: 'assistant', content: [{ type: 'text', text: 'working' }] };
+  const more = { role: 'user', content: [{ type: 'text', text: 'more', cache_control: mark }] };
+  const note = { role: 'system', content: [{ type: 'text', text: "Today's date is 2026-12-26." }] };
+  s.main([noticed, reply, more, note], 1200);
+  s.llm.llmMessages = [work, reply, { role: 'user', content: [{ type: 'text', text: 'more' }] }];
+  await s.turns(6);
+  const sent = s.sentPayloads[0].messages;
+  assert.deepEqual(sent.slice(0, 3), [noticed, reply, more], 'main as sent, the notice and its cache marker included');
+  assert.equal(sent.length, 4, 'main\'s closing note is left out');
+  assert.match(sent[3].content[0].text, /^<system-reminder>This is a side request/);
+  assert.equal(sent[3].content[0].cache_control, undefined);
+  const { align } = events().findLast((e) => e.event === 'check');
+  assert.deepEqual(align, { aligned: true, format: 'messages', mainLen: 4, forkLen: 4, lead: 0, common: 3 });
   s.close();
 });
 

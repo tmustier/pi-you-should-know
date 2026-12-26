@@ -261,7 +261,7 @@ const EXPLAIN_SCREEN_BUTTONS: Button<"chat" | "later" | "dismiss">[] = [
 
 // Provider payloads keep their other fields when spread; only these fields are inspected.
 type WireBlock = { type: string; cache_control?: object };
-type WireMessage = { content?: string | WireBlock[] | null };
+type WireMessage = { role?: string; content?: string | WireBlock[] | null };
 type Payload = { model: string; messages?: WireMessage[]; input?: unknown[] };
 const isObject = (value: unknown): value is Record<string, unknown> => value !== null && typeof value === "object";
 function payload(value: unknown): Payload | undefined {
@@ -271,6 +271,36 @@ function payload(value: unknown): Payload | undefined {
 		(m.content == null || typeof m.content === "string" || Array.isArray(m.content) &&
 			m.content.every((b: unknown) => isObject(b) && typeof b.type === "string")))) return value as Payload;
 }
+/**
+ * Where a check's own copy of the conversation meets the main request: the latest item both hold.
+ * The two are not compared from the start, because the main request can differ from the copy
+ * anywhere before that point: a provider may put items in front that the copy's conversion does
+ * not make (the Codex provider declares the tools in a leading item; the Anthropic OAuth fix moves
+ * the system prompt into a message), and an extension may have changed a message on its way out
+ * (a subagent's completion notice is added to the tool result it arrived with). Everything up to
+ * the meeting point is taken from main as sent; only what follows it comes from the copy.
+ *
+ * `before` is the question's place in the copy: it and anything after it never match. Identical
+ * items are paired in order of appearance.
+ */
+function meet<T>(main: readonly T[], fork: readonly T[], before: number, key: (item: T) => unknown): { main: number; fork: number } | undefined {
+	const numbered = (items: readonly T[]) => {
+		const seen = new Map<string, number>();
+		return items.map((item) => {
+			const text = JSON.stringify(key(item));
+			const nth = (seen.get(text) ?? 0) + 1;
+			seen.set(text, nth);
+			return `${nth}:${text}`;
+		});
+	};
+	const inFork = new Map(numbered(fork.slice(0, before)).map((text, index) => [text, index]));
+	const mainKeys = numbered(main);
+	for (let i = mainKeys.length - 1; i >= 0; i--) {
+		const j = inFork.get(mainKeys[i]);
+		if (j !== undefined) return { main: i, fork: j };
+	}
+}
+
 type Aligned =
 	| { align: { aligned: false; why: string }; payload?: never; copiedMain?: never }
 	| { align: { aligned: true } & (
@@ -711,43 +741,29 @@ export default function (pi: ExtensionAPI) {
 		if (mainRoute !== routeOf(model)) return { align: { aligned: false, why: "provider differs" } };
 		if (main.model !== f.model) return { align: { aligned: false, why: "model differs" } };
 		if (main.input && f.input) {
-			// Responses-style APIs cache by prefix, so the request must begin with main's items as
-			// sent. A provider may put items in front that this request's own conversion does not
-			// make (the Codex provider declares the tools in a leading item), so line the two up
-			// and keep main's. The question, last, never matches.
-			const key = (item: unknown) => JSON.stringify(item);
-			let lead = 0, common = 0;
-			for (let start = 0; start < main.input.length && common < main.input.length - start; start++) {
-				let matched = 0;
-				while (start + matched < main.input.length && matched < f.input.length - 1 &&
-					key(main.input[start + matched]) === key(f.input[matched])) matched++;
-				if (matched > common) { lead = start; common = matched; }
-			}
-			const align = { aligned: true as const, format: "responses" as const, mainLen: main.input.length, forkLen: f.input.length, lead, common };
-			if (common === 0) return { payload: { ...main, input: f.input }, align };
+			// Responses-style APIs cache by prefix, so the request must begin with main's items as sent.
+			const met = meet(main.input, f.input, f.input.length - 1, (item) => item);
+			const align = { aligned: true as const, format: "responses" as const, mainLen: main.input.length, forkLen: f.input.length,
+				lead: met ? met.main - met.fork : 0, common: met ? met.fork + 1 : 0 };
+			if (!met) return { payload: { ...main, input: f.input }, align };
 			// The check only answers in text. Main's tools stay declared, because they are part of
 			// the cached prefix, but the model may not call them.
-			return { payload: { ...main, input: [...main.input.slice(0, lead + common), ...f.input.slice(common)], tool_choice: "none" }, align,
-				copiedMain: lead + common === main.input.length ? main : undefined };
+			return { payload: { ...main, input: [...main.input.slice(0, met.main + 1), ...f.input.slice(met.fork + 1)], tool_choice: "none" }, align,
+				copiedMain: met.main === main.input.length - 1 ? main : undefined };
 		}
 		if (!main.messages || !f.messages) return { align: { aligned: false, why: "no message list" } };
 		const mainMsgs = main.messages;
 		const forkMsgs = f.messages.map(unmark);
-		// Another extension may put messages in front of the main request after Pi builds it (the
-		// Anthropic OAuth fix moves the system prompt into a leading user message), so the fork's
-		// first message can match a later one in main. Main's leading messages are kept as sent.
-		let lead = 0, common = 0;
-		for (let start = 0; start < mainMsgs.length && common < mainMsgs.length - start; start++) {
-			let matched = 0;
-			while (start + matched < mainMsgs.length && matched < forkMsgs.length &&
-				JSON.stringify(unmark(mainMsgs[start + matched])) === JSON.stringify(forkMsgs[matched])) matched++;
-			if (matched > common) { lead = start; common = matched; }
-		}
-		const same = lead + common;
-		const align = { aligned: true as const, format: "messages" as const, mainLen: mainMsgs.length, forkLen: forkMsgs.length, lead, common };
-		if (common === 0) return { payload: { ...main, messages: forkMsgs }, align };
+		// Claude Code ends a request with its own notes (role "system"), after the question here and
+		// after the last cached message in main. Main's are left out; this request's follow the question.
+		const question = forkMsgs.findLastIndex((m) => m.role !== "system" && m.role !== "assistant");
+		const mainEnd = mainMsgs.findLastIndex((m) => m.role !== "system");
+		const met = meet(mainMsgs.slice(0, mainEnd + 1), forkMsgs, question < 0 ? forkMsgs.length - 1 : question, unmark);
+		const same = met ? met.main + 1 : 0, common = met ? met.fork + 1 : 0;
+		const align = { aligned: true as const, format: "messages" as const, mainLen: mainMsgs.length, forkLen: forkMsgs.length, lead: same - common, common };
+		if (!met) return { payload: { ...main, messages: forkMsgs }, align };
 		const head = mainMsgs.slice(0, same);
-		if (same < mainMsgs.length) {
+		if (same <= mainEnd && !head.some((m) => Array.isArray(m.content) && m.content.some((b) => b.cache_control))) {
 			// Main's marker fell outside the match: put the same marker on the last
 			// matching message so Anthropic can still look back to main's cache.
 			let marker: object | undefined;
@@ -765,7 +781,7 @@ export default function (pi: ExtensionAPI) {
 		}
 		// Main's own messages (marker included), then the new tail, unmarked.
 		return { payload: { ...main, messages: [...head, ...forkMsgs.slice(common)] }, align,
-			copiedMain: same === mainMsgs.length ? main : undefined };
+			copiedMain: same === mainEnd + 1 ? main : undefined };
 	};
 	const unmark = (m: WireMessage): WireMessage =>
 		Array.isArray(m.content) ? { ...m, content: m.content.map(({ cache_control: _drop, ...b }) => b) } : m;
